@@ -68,7 +68,7 @@ DOH_SERVERS = [
     ("https://cloudflare-dns.com/dns-query", {"accept": "application/dns-json"}),
 ]
 WORKFLOW_FILE = env("HC_WORKFLOW_FILE", ".github/workflows/checks.yml")  # HC_WORKFLOW_FILE (where the CI tool versions are pinned)
-PATCH_GRACE_DAYS = env_int("HC_PATCH_GRACE_DAYS", 14)  # HC_PATCH_GRACE_DAYS (Node patch releases get this long before a warning)
+TOOL_BEHIND_DAYS = env_int("HC_TOOL_BEHIND_DAYS", 30)  # HC_TOOL_BEHIND_DAYS (a pinned tool may trail a newer release in its major version this long)
 USER_AGENT = "Mozilla/5.0 (compatible; mote-health-check; +" + SITE + ")"
 TIMEOUT = 20
 
@@ -79,8 +79,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def http(url, method="GET", follow=True, headers=None):
-    """Return (status, headers, body). HTTP error statuses are returned, not raised."""
+def http(url, method="GET", follow=True, headers=None, limit=2_000_000):
+    """Return (status, headers, body). HTTP error statuses are returned, not raised.
+
+    The body is cut off after `limit` bytes; raise it for large JSON documents.
+    """
     req = urllib.request.Request(url, method=method)
     req.add_header("User-Agent", USER_AGENT)
     for key, value in (headers or {}).items():
@@ -88,9 +91,9 @@ def http(url, method="GET", follow=True, headers=None):
     opener = urllib.request.build_opener() if follow else urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(req, timeout=TIMEOUT) as resp:
-            return resp.status, resp.headers, resp.read(2_000_000)
+            return resp.status, resp.headers, resp.read(limit)
     except urllib.error.HTTPError as err:
-        return err.code, err.headers, err.read(2_000_000) if method == "GET" else b""
+        return err.code, err.headers, err.read(limit) if method == "GET" else b""
 
 
 def get_text(path):
@@ -386,48 +389,154 @@ def version_tuple(text):
     return tuple(int(n) for n in re.findall(r"\d+", text)[:3])
 
 
-def check_tool_versions():
-    """Dependabot cannot see tools pinned inside workflow text, so compare them with the latest releases.
+def release_steps(pinned, newer):
+    """Describe newer releases by step from the one before: "1 minor and 2 patch releases behind"."""
+    counts, prev = {"major": 0, "minor": 0, "patch": 0}, pinned
+    for v in newer:
+        counts["major" if v[0] > prev[0] else "minor" if v[1] > prev[1] else "patch"] += 1
+        prev = v
+    parts = [f"{n} {kind}" for kind, n in counts.items() if n]
+    words = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    return f"{words} release{'s' if len(newer) > 1 else ''} behind"
 
-    A newer major or minor release warns. A newer patch release warns for Node
-    only (it ships security fixes), and only after a grace period.
+
+def judge_tool(name, pinned, releases, advisories, now, lookup_error=""):
+    """The tool-version policy, with no network access, so it can be tested offline.
+
+    releases: (version, released) pairs of stable releases, in any order; for Node
+    only its pinned major line. advisories: what is known to affect the pinned
+    version, or None when the lookup failed (lookup_error says why).
+    PASS when the pinned version is current, or every newer release is in the same
+    major version and the oldest of them is under TOOL_BEHIND_DAYS old. WARN on a
+    known advisory (whatever the age), a newer major version, or being behind for
+    TOOL_BEHIND_DAYS or more, counted from the first newer release.
+    """
+    row = f"Tool: {name}"
+    if pinned is None:
+        return (row, WARN, f"Could not find the pinned version in {WORKFLOW_FILE}")
+    p = version_tuple(pinned)
+    newer = sorted((version_tuple(v), v, when) for v, when in releases if version_tuple(v) > p)
+    if newer:
+        age = (now - newer[0][2]).days
+        status_text = f"Pinned {pinned}, {release_steps(p, [n[0] for n in newer])} (latest {newer[-1][1]}), oldest {age} day{'' if age == 1 else 's'}"
+        if newer[-1][0][0] > p[0]:
+            status, why = WARN, "a newer major version exists"
+        elif age >= TOOL_BEHIND_DAYS:
+            status, why = WARN, f"over the {TOOL_BEHIND_DAYS}-day limit"
+        else:
+            status, why = PASS, "within policy"
+        msg = f"{status_text}: {why}"
+    else:
+        status, msg = PASS, f"{pinned} is the latest"
+    if advisories:
+        return (row, WARN, f"Pinned {pinned} is affected by {', '.join(advisories)}: update now. {msg}")
+    if advisories is None:
+        return (row, WARN, f"{msg}; the security advisory lookup failed" + (f": {lookup_error}" if lookup_error else ""))
+    return (row, status, msg)
+
+
+def github_headers():
+    headers = {"accept": "application/vnd.github+json"}
+    if os.environ.get("GH_TOKEN"):  # the workflow's token avoids the shared-runner rate limit
+        headers["authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+    return headers
+
+
+def get_json(url, headers=None, limit=2_000_000):
+    status, _, body = http(url, headers=headers, limit=limit)
+    if status != 200:
+        raise RuntimeError(f"{url} returned {status}")
+    return json.loads(body)
+
+
+def utc(stamp):
+    """An ISO date or timestamp as an aware UTC datetime; a bare date counts as midnight UTC."""
+    when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def github_advisories(ecosystem, packages, version):
+    """IDs of the reviewed and malware advisories in GitHub's database that affect any of packages at version."""
+    found = []
+    for package in packages:
+        for kind in ("reviewed", "malware"):
+            query = urllib.parse.urlencode({"ecosystem": ecosystem, "affects": f"{package}@{version}", "type": kind, "per_page": 100})
+            for adv in get_json("https://api.github.com/advisories?" + query, github_headers()):
+                label = f"{adv['ghsa_id']} ({adv.get('severity') or kind})"
+                if not adv.get("withdrawn_at") and label not in found:
+                    found.append(label)
+    return found
+
+
+def npm_releases(tool, pinned):
+    """Stable npm releases with their publish dates. The full document is only read when behind:
+    Playwright's is about 17 MB, because of its nightly builds."""
+    latest = get_json(f"https://registry.npmjs.org/{tool}/latest")["version"]
+    if version_tuple(latest) <= version_tuple(pinned):
+        return []
+    data = get_json(f"https://registry.npmjs.org/{tool}", limit=64_000_000)
+    return [(v, utc(data["time"][v])) for v in data["versions"] if "-" not in v and v in data["time"]]
+
+
+def lychee_releases():
+    """lychee's GitHub releases; the repo also tags lychee-lib releases and a nightly build."""
+    rels = get_json("https://api.github.com/repos/lycheeverse/lychee/releases?per_page=100", github_headers())
+    return [(r["tag_name"][len("lychee-v"):], utc(r["published_at"])) for r in rels
+            if r["tag_name"].startswith("lychee-v") and not r["prerelease"] and not r["draft"] and r.get("published_at")]
+
+
+def check_tool_versions():
+    """Dependabot cannot see tools pinned inside workflow text, so compare them with their releases.
+
+    The policy is in judge_tool. Advisories come from GitHub's advisory database
+    for the npm tools and lychee. Node's own release index marks security
+    releases, so a newer security release in the pinned major line counts as an
+    advisory for Node. Node is only compared within its pinned major line (an
+    even-numbered LTS line is supported long after the next one comes out). Each
+    tool is checked on its own, so one failed lookup costs only its own row.
     """
     with open(WORKFLOW_FILE, encoding="utf-8") as f:
         workflow = f.read()
-    node = re.search(r"NODE_VERSION:\s*(\d+\.\d+\.\d+)", workflow)
-    lychee = re.search(r"lycheeVersion:\s*v(\d+\.\d+\.\d+)", workflow)
-    npm_tools = {}
-    for tool in ("html-validate", "pa11y-ci", "playwright"):
-        m = re.search(re.escape(tool) + r"@(\d+\.\d+\.\d+)", workflow)
-        npm_tools[tool] = m.group(1) if m else None
 
-    def judge(name, pinned, latest, patch_warns=False, age_days=0):
+    def pin(pattern):
+        m = re.search(pattern, workflow)
+        return m.group(1) if m else None
+
+    def node():
+        pinned = pin(r"NODE_VERSION:\s*(\d+\.\d+\.\d+)")
         if pinned is None:
-            return (f"Tool: {name}", WARN, f"Could not find the pinned version in {WORKFLOW_FILE}")
-        p, l = version_tuple(pinned), version_tuple(latest)
-        if l <= p:
-            return (f"Tool: {name}", PASS, f"{pinned} is the latest")
-        if l[:2] != p[:2]:
-            return (f"Tool: {name}", WARN, f"Pinned {pinned}, latest is {latest}")
-        if patch_warns and age_days >= PATCH_GRACE_DAYS:
-            return (f"Tool: {name}", WARN, f"Pinned {pinned}, patch {latest} has been out {age_days} days")
-        return (f"Tool: {name}", PASS, f"{pinned} (patch {latest} available)")
+            return pinned, [], []
+        line = [r for r in get_json("https://nodejs.org/dist/index.json")
+                if re.fullmatch(rf"v{version_tuple(pinned)[0]}\.\d+\.\d+", r["version"])]
+        releases = [(r["version"][1:], utc(r["date"])) for r in line]
+        security = [f"security release {r['version'][1:]}" for r in reversed(line)
+                    if r.get("security") and version_tuple(r["version"]) > version_tuple(pinned)]
+        return pinned, releases, security
 
+    def npm(tool):
+        pinned = pin(re.escape(tool) + r"@(\d+\.\d+\.\d+)")
+        return pinned, (npm_releases(tool, pinned) if pinned else []), ("npm", [tool])
+
+    def lychee():
+        # The lychee binary and its lychee-lib crate are released together under the same version.
+        pinned = pin(r"lycheeVersion:\s*v(\d+\.\d+\.\d+)")
+        return pinned, (lychee_releases() if pinned else []), ("rust", ["lychee", "lychee-lib"])
+
+    now = datetime.now(timezone.utc)
     out = []
-    major = node.group(1).split(".")[0] if node else None
-    _, _, body = http("https://nodejs.org/dist/index.json")
-    releases = [r for r in json.loads(body) if r["version"].startswith(f"v{major}.")]
-    latest = releases[0]
-    age = (datetime.now(timezone.utc) - datetime.fromisoformat(latest["date"] + "T00:00:00+00:00")).days
-    out.append(judge("Node", node.group(1) if node else None, latest["version"].lstrip("v"), True, age))
-    for tool, pinned in npm_tools.items():
-        _, _, body = http(f"https://registry.npmjs.org/{tool}/latest")
-        out.append(judge(tool, pinned, json.loads(body)["version"]))
-    gh_headers = {"accept": "application/vnd.github+json"}
-    if os.environ.get("GH_TOKEN"):  # the workflow's token avoids the shared-runner rate limit
-        gh_headers["authorization"] = "Bearer " + os.environ["GH_TOKEN"]
-    _, _, body = http("https://api.github.com/repos/lycheeverse/lychee/releases/latest", headers=gh_headers)
-    out.append(judge("lychee", lychee.group(1) if lychee else None, json.loads(body)["tag_name"].split("-v")[-1]))
+    for name, lookup in (("Node", node), *[(t, lambda t=t: npm(t)) for t in ("html-validate", "pa11y-ci", "playwright")], ("lychee", lychee)):
+        try:
+            pinned, releases, advisories = lookup()
+        except Exception as err:  # noqa: BLE001 - one tool's failed lookup must not hide the others
+            out.append((f"Tool: {name}", WARN, f"Could not read its releases: {type(err).__name__}: {err}"))
+            continue
+        lookup_error = ""
+        if isinstance(advisories, tuple):  # (ecosystem, packages): look them up in GitHub's database
+            try:
+                advisories = github_advisories(*advisories, pinned) if pinned else []
+            except Exception as err:  # noqa: BLE001 - reported in the row
+                advisories, lookup_error = None, f"{type(err).__name__}: {err}"
+        out.append(judge_tool(name, pinned, releases, advisories, now, lookup_error))
     return out
 
 
